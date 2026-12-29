@@ -33,17 +33,16 @@ using std::string;
 #undef dout_prefix
 #define dout_prefix *_dout << "nvmeofgw " << __PRETTY_FUNCTION__ << " "
 
-NVMeofHaStrategy* NVMeofGwMap::strategy(const NvmeGroupKey& group_key) const {
-
-  HaMode ha_mode;
+HaMode NVMeofGwMap::get_ha_mode(const NvmeGroupKey& group_key) const {
   if (auto it = _ha_mode.find(group_key); it != _ha_mode.end()) {
-    ha_mode = it->second;
-  } else { // when called create the first GW in the group
-    uint64_t is_active = g_conf().get_val<uint64_t>("mon_nvmeofgw_default_ha_mode");
-    ha_mode = (is_active) ? HaMode::ACTIVE_ACTIVE:  HaMode::ACTIVE_PASSIVE;
+    return it->second;
   }
-  ha_strategy = create_ha_strategy(ha_mode);// TODO call get_ha_strategy
-  return ha_strategy.get();
+  uint64_t is_active = g_conf().get_val<uint64_t>("mon_nvmeofgw_default_ha_mode");
+  return (is_active) ? HaMode::ACTIVE_ACTIVE : HaMode::ACTIVE_PASSIVE;
+}
+
+NVMeofHaStrategy* NVMeofGwMap::strategy(const NvmeGroupKey& group_key) const {
+  return get_ha_strategy(get_ha_mode(group_key));
 }
 
 // ======= 2.Event delegation calls ======================
@@ -353,26 +352,37 @@ int NVMeofGwMap::cfg_delete_gw_active_active(
 {
     dout(10) << " has NVMEOFHA: 1" << dendl;
     if (is_failover_outgoing_active_active(group_key)) {
-      dout(4) << "GW-id is in failover now, cannot add gw, try later "
+      dout(4) << "GW group is in failover now, cannot delete gw, try later "
               << group_key << " " << gw_id << dendl;
       return -EBUSY;
     }
-    if (created_gws[group_key].find(gw_id) != created_gws[group_key].end()) {
-      auto &state = created_gws[group_key][gw_id];
-      if (state.availability == gw_availability_t::GW_AVAILABLE) {
-         state.availability = gw_availability_t::GW_DELETING;
-         dout(4) << " Deleting  GW :"<< gw_id  << " in Available state  "
-                 << " Resulting GW availability: "
-                  << state.availability  << dendl;
-         return 0;
-      }
-    } else return -EINVAL;
+    auto grp_it = created_gws.find(group_key);
+    if (grp_it == created_gws.end()) {
+      return -EINVAL;
+    }
+    auto gw_it = grp_it->second.find(gw_id);
+    if (gw_it == grp_it->second.end()) {
+      return -EINVAL;
+    }
 
+    auto &state = gw_it->second;
+    if (state.availability == gw_availability_t::GW_AVAILABLE) {
+      state.availability = gw_availability_t::GW_DELETING;
+      dout(4) << " Deleting GW :" << gw_id << " in Available state, marked GW_DELETING"
+              << dendl;
+      return 0;
+    }
+
+    // Non-available GW (e.g. GW_CREATED, GW_UNAVAILABLE) can be deleted immediately from DB
     return do_delete_gw_active_active(gw_id, group_key);
 }
 
 void NVMeofGwMap::check_all_gws_in_deleting_state(const NvmeGwId &gw_id,
     const NvmeGroupKey& group_key) {
+  // Forced deletion of all deleting gateways is specific to Active-Passive mode
+  if (_ha_mode[group_key] != HaMode::ACTIVE_PASSIVE) {
+    return;
+  }
   for (auto& gws_states: created_gws[group_key]) {
     auto& state = gws_states.second;
     if (state.availability != gw_availability_t::GW_DELETING) {
@@ -393,6 +403,10 @@ void NVMeofGwMap::check_all_gws_in_deleting_state(const NvmeGwId &gw_id,
 
 int  NVMeofGwMap::do_erase_gw_id(const NvmeGwId &gw_id,
       const NvmeGroupKey& group_key) {
+
+  if (mon && mon->nvmegwmon()) {
+    mon->nvmegwmon()->erase_last_beacon(gw_id, group_key);
+  }
 
   fsm_timers[group_key].erase(gw_id);
   if (fsm_timers[group_key].size() == 0)
@@ -438,24 +452,36 @@ int NVMeofGwMap::do_delete_gw(
 int NVMeofGwMap::do_delete_gw_active_active(
   const NvmeGwId &gw_id, const NvmeGroupKey& group_key)
 {
-  for (auto& gws_states: created_gws[group_key]) {
-    if (gws_states.first == gw_id) {
-      auto& state = gws_states.second;
-       dout(10) << " Delete GW :"<< gw_id  << " ANA grpid: "
-                << state.ana_grp_id  << dendl;
-      if(is_last_gw_in_location(gw_id, group_key, state.location)) {
-        disaster_map_remove_location(group_key, state.location);
-      }
-      for (auto& itr: created_gws[group_key]) {
-       remove_grp_id(itr.first, group_key, state.ana_grp_id);
-      }
-      modify_location_ana_group(group_key, created_gws[group_key][gw_id].location, false);
-      do_erase_gw_id(gw_id, group_key);
-      update_ana_states_location_modified(group_key);
-      return 0;
-    }
+  auto grp_it = created_gws.find(group_key);
+  if (grp_it == created_gws.end()) {
+    return -EINVAL;
   }
-  return -EINVAL;
+  auto gw_it = grp_it->second.find(gw_id);
+  if (gw_it == grp_it->second.end()) {
+    return -EINVAL;
+  }
+
+  auto& state = gw_it->second;
+  NvmeLocation loc = state.location;
+  NvmeAnaGrpId ana_grp_id = state.ana_grp_id;
+  dout(10) << " Delete GW :" << gw_id << " location: " << loc
+           << " ANA grpid: " << ana_grp_id << dendl;
+
+  if (is_last_gw_in_location(gw_id, group_key, loc)) {
+    disaster_map_remove_location(group_key, loc);
+  }
+  for (auto& itr: created_gws[group_key]) {
+    remove_grp_id(itr.first, group_key, ana_grp_id);
+  }
+
+  // Erase the GW from created_gws and maps first
+  do_erase_gw_id(gw_id, group_key);
+
+  // Release the ANA group if this was the last gateway in that location
+  modify_location_ana_group(group_key, loc, false);
+
+  update_ana_states_location_modified(group_key);
+  return 0;
 }
 
 int NVMeofGwMap::cfg_admin_state_change(const NvmeGwId &gw_id,
@@ -475,16 +501,21 @@ int NVMeofGwMap::cfg_admin_state_change(const NvmeGwId &gw_id,
       if (st.gw_admin_state == gw_admin_state_t::GW_ADMIN_ENABLED) {
         dout(4) << "GW-id set admin Disabled " << group_key
                 << " " << gw_id << dendl;
+        st.gw_admin_state = state;
+        if (mon && mon->nvmegwmon()) {
+          mon->nvmegwmon()->erase_last_beacon(gw_id, group_key);
+        }
         if (st.availability == gw_availability_t::GW_AVAILABLE) {
-          const auto delay = g_conf().get_val<std::chrono::seconds>(
-            "mon_nvmeofgw_delay_internal_failovers");
-          if (delay > std::chrono::seconds(0)) {
-            skip_failovers_for_group(group_key, delay);
+          // In Active-Active mode, hold_ios coordinates quiescing, so skip-failovers delay is needed only for Active-Passive
+          if (_ha_mode[group_key] == HaMode::ACTIVE_PASSIVE) {
+            const auto delay = g_conf().get_val<std::chrono::seconds>(
+              "mon_nvmeofgw_delay_internal_failovers");
+            if (delay > std::chrono::seconds(0)) {
+              skip_failovers_for_group(group_key, delay);
+            }
           }
-          //process_gw_map_gw_down(gw_id, group_key, propose_pending);
           handle_gw_down(gw_id, group_key, propose_pending);
         }
-        st.gw_admin_state = state;
         propose_pending = true;
       }
     } else if (state == gw_admin_state_t::GW_ADMIN_ENABLED) {
@@ -1115,7 +1146,9 @@ void NVMeofGwMap::process_failover_list(bool & propose_pending) {
             for (auto& [_gw_id, _state]: created_gws[group_key]) { // pass all alive GWs
               if (entry.gw_id == _gw_id)
                  continue;
-              if (!_state.last_gw_map_epoch_valid) {
+              // Only require map confirmation from currently AVAILABLE gateways
+              if (_state.availability == gw_availability_t::GW_AVAILABLE &&
+                  !_state.last_gw_map_epoch_valid) {
                 entry.hold_io_map_accepted = false;
                 group_hold_on_map_accepted = false;
                 break;
@@ -1129,10 +1162,11 @@ void NVMeofGwMap::process_failover_list(bool & propose_pending) {
             dout(1) << "waiting list: GW not exist in the DB. gw_id "<< entry.gw_id << dendl;
             entry.to_remove = true;
           }
-        } 
+        }
       } else {
+        // Entry timer not expired yet: do not advance blocklist for this group, but continue processing others
         group_hold_on_map_accepted = false;
-        return;
+        break;
       }
     }
     for (struct WaitingList& entry : list) {
@@ -1149,27 +1183,30 @@ void NVMeofGwMap::process_failover_list(bool & propose_pending) {
            * */
           epoch_t osd_epoch = 0;
           int rc = blocklist_gw(entry.gw_id, entry.group_key, 0, osd_epoch, true);
-            if (rc) {
-              //start failover even when nonces are empty !
-              //gw_state.active_state(ANA_groupid);
-            } else {
-              /* Successfull  blocklist:
-                 set target osd epoch for all gws in the group
-                 start failover timeout for all gws in the group
-              */
-              auto& gws_states = created_gws[group_key];
-              for (auto& gw_state_it: gws_states) {
-                auto& st = gw_state_it.second;
-                if (st.availability == gw_availability_t::GW_AVAILABLE) {
-                  st.blocklist_data[0].osd_epoch = osd_epoch;
-                  st.blocklist_data[0].is_failover = true;
-                  start_timer(gw_state_it.first, group_key, ACTIVE_ACTIVE_FAILOVER_TIMER, 30);
-                }
+          if (rc) {
+            // No nonces to blocklist (e.g. GW failed before establishing I/O contexts) or blocklist failed.
+            // Mark entry for removal so failover queue does not stall.
+            dout(1) << "no nonces to blocklist for gw_id " << entry.gw_id
+                    << ", completing failover entry" << dendl;
+            entry.to_remove = true;
+          } else {
+            /* Successful blocklist:
+               set target osd epoch for all available gws in the group
+               start failover timeout for all available gws in the group
+            */
+            auto& gws_states = created_gws[group_key];
+            for (auto& gw_state_it: gws_states) {
+              auto& st = gw_state_it.second;
+              if (st.availability == gw_availability_t::GW_AVAILABLE) {
+                st.blocklist_data[0].osd_epoch = osd_epoch;
+                st.blocklist_data[0].is_failover = true;
+                start_timer(gw_state_it.first, group_key, ACTIVE_ACTIVE_FAILOVER_TIMER, 30);
               }
-              dout(1) << "removed GW's entry from failover waiting list "
-                      << entry.gw_id << dendl;
-              entry.to_remove = true;
-           }
+            }
+            dout(1) << "removed GW's entry from failover waiting list "
+                    << entry.gw_id << dendl;
+            entry.to_remove = true;
+          }
         } 
       }
     }
@@ -1196,7 +1233,8 @@ void NVMeofGwMap::process_failover_list(bool & propose_pending) {
 
 bool NVMeofGwMap::is_gw_in_failover_active_active(const NvmeGwId &gw_id, const NvmeGroupKey& group_key)
 {
-  return _ha_mode[group_key] == HaMode::ACTIVE_ACTIVE && is_timer_started(gw_id, group_key, 0);
+  return _ha_mode[group_key] == HaMode::ACTIVE_ACTIVE &&
+         is_timer_started(gw_id, group_key, ACTIVE_ACTIVE_FAILOVER_TIMER);
 }
 
 /*
@@ -1285,6 +1323,9 @@ int NVMeofGwMap::process_gw_map_gw_down(
   if (gw_state != gws_states.end()) {
     dout(10) << "GW down " << gw_id << dendl;
     auto& st = gw_state->second;
+    if (mon && mon->nvmegwmon()) {
+      mon->nvmegwmon()->erase_last_beacon(gw_id, group_key);
+    }
     st.set_unavailable_state();
     st.set_last_gw_down_ts();
     st.reset_beacon_sequence();
@@ -1315,6 +1356,9 @@ int NVMeofGwMap::process_gw_map_gw_down_active_active(
 	  if (gw_state != gws_states.end()) {
 	    dout(10) << "GW down (A/A mode) " << gw_id << dendl;
 	    struct NvmeGwMonState & st = gw_state->second;
+	    if (mon && mon->nvmegwmon()) {
+	      mon->nvmegwmon()->erase_last_beacon(gw_id, group_key);
+	    }
 	    st.set_unavailable_state();
 	    st.set_last_gw_down_ts();
 	    st.reset_beacon_sequence();
@@ -1536,6 +1580,7 @@ void  NVMeofGwMap::periodic_ha_handle_active_active(const NvmeGroupKey& group_ke
               << group_key  << dendl;
       return;
     }
+    std::vector<NvmeGwId> gws_to_delete;
     for (auto& [gw_id, state]: created_gws[group_key]) { // loop for GWs inside nqn group
       if (state.availability == gw_availability_t::GW_AVAILABLE ) {
         // if some state is not ACTIVE
@@ -1563,9 +1608,12 @@ void  NVMeofGwMap::periodic_ha_handle_active_active(const NvmeGroupKey& group_ke
         }
       }
       if (state.availability == gw_availability_t::GW_DELETING) {
-        do_delete_gw_active_active(gw_id, group_key);
-        propose = true;
+        gws_to_delete.push_back(gw_id);
       }
+    }
+    for (const auto& del_id : gws_to_delete) {
+      do_delete_gw_active_active(del_id, group_key);
+      propose = true;
     }
     if (propose) {
       increment_gw_epoch(group_key);

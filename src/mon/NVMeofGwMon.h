@@ -90,7 +90,8 @@ public:
   void check_subs(bool type);
   void check_sub(Subscription *sub);
   void check_sub_unconditional(Subscription *sub);
- 
+  void erase_last_beacon(const NvmeGwId &gw_id, const NvmeGroupKey& group_key);
+
   const NVMeofGwMap& get_map() const { return map; }
 
   std::map<NvmeGroupKey, std::map<NvmeGwId, utime_t>> gws_deleting_time;

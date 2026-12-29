@@ -9,12 +9,14 @@
 #include "NVMeofGwHaStrategy.h"
 #include "NVMeofGwMap.h" // Included here where NVMeofGwMap member calls are used
 
-// Factory instantiation
-std::shared_ptr<NVMeofHaStrategy> create_ha_strategy(HaMode mode) {
+// Singleton Strategy Accessor (Zero Heap Allocations)
+NVMeofHaStrategy* get_ha_strategy(HaMode mode) {
+    static ActiveActiveHaStrategy active_active_strategy;
+    static ActivePassiveHaStrategy active_passive_strategy;
     if (mode == HaMode::ACTIVE_ACTIVE) {
-        return std::make_shared<ActiveActiveHaStrategy>();
+        return &active_active_strategy;
     }
-    return std::make_shared<ActivePassiveHaStrategy>();
+    return &active_passive_strategy;
 }
 
 // ============================================================================

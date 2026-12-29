@@ -78,8 +78,8 @@ public:
    // void update_ana_states(NVMeofGwMap& map) override;
 };
 
-// Factory Helper
-std::shared_ptr<NVMeofHaStrategy> create_ha_strategy(HaMode mode);
+// Singleton Strategy Accessor (Zero Heap Allocations)
+NVMeofHaStrategy* get_ha_strategy(HaMode mode);
 
 
 #endif /* MON_NVMEOFGWHASTRATEGY_H_ */

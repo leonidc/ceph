@@ -53,10 +53,7 @@ class Monitor;
 class NVMeofGwMap
 {
 private:
-  // Mutable allows strategy() to lazily instantiate even if map context is const
-  mutable std::shared_ptr<NVMeofHaStrategy> ha_strategy;
-  // Helper method that returns the strategy instance
-  //HaMode ha_mode{HaMode::ACTIVE_ACTIVE};//TODO make it configurable per GW group
+  // Helper methods that return the strategy and configured HA mode for the group
   NVMeofHaStrategy* strategy(const NvmeGroupKey& group_key) const;
 
 public:
@@ -135,6 +132,13 @@ public:
     const NvmeGroupKey& group_key);
   int cfg_add_gw(const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     uint64_t features);
+  HaMode get_ha_mode(const NvmeGroupKey& group_key) const;
+
+  bool is_gw_exists(const NvmeGwId &gw_id, const NvmeGroupKey& group_key) const {
+    auto it = created_gws.find(group_key);
+    return (it != created_gws.end() && it->second.count(gw_id) > 0);
+  }
+
   int cfg_delete_gw(const NvmeGwId &gw_id, const NvmeGroupKey& group_key);
   int cfg_delete_gw_active_active(
     const NvmeGwId &gw_id, const NvmeGroupKey& group_key);

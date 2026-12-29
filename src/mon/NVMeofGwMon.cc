@@ -733,9 +733,11 @@ bool NVMeofGwMon::prepare_command(MonOpRequestRef op)
       rc = pending_map.handle_gw_deletion(id, group_key);
       if (rc == 0) {
         bool propose = false;
-        // Simulate  immediate Failover of this GW
-        process_gw_down(id, group_key, propose);
-        pending_map.check_all_gws_in_deleting_state(id, group_key);
+        // If the GW is still present (in GW_DELETING state), initiate failover to retire it safely
+        if (pending_map.is_gw_exists(id, group_key)) {
+          process_gw_down(id, group_key, propose);
+          pending_map.check_all_gws_in_deleting_state(id, group_key);
+        }
       } else if (rc == -EINVAL) {
 	dout (4) << "Error: GW not found in the database " << id << " "
 		 << pool << " " << group << "  rc " << rc << dendl;
@@ -966,15 +968,19 @@ bool NVMeofGwMon::prepare_command(MonOpRequestRef op)
   return response;
 }
 
-void NVMeofGwMon::process_gw_down(const NvmeGwId &gw_id,
-   const NvmeGroupKey& group_key, bool &propose_pending)
+void NVMeofGwMon::erase_last_beacon(const NvmeGwId &gw_id, const NvmeGroupKey& group_key)
 {
   LastBeacon lb = {gw_id, group_key};
   auto it = last_beacon.find(lb);
   if (it != last_beacon.end()) {
     last_beacon.erase(it);
   }
-  //pending_map.process_gw_map_gw_down(gw_id, group_key, propose_pending);
+}
+
+void NVMeofGwMon::process_gw_down(const NvmeGwId &gw_id,
+   const NvmeGroupKey& group_key, bool &propose_pending)
+{
+  erase_last_beacon(gw_id, group_key);
   pending_map.handle_gw_down(gw_id, group_key, propose_pending);
 }
 
